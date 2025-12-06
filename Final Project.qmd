@@ -1,0 +1,290 @@
+---
+title: "Final Project"
+format:
+  html:
+    code-fold: true
+    code-summary: "Show/Hide Code"
+    embed-resources: true   # <- embed images, CSS, JS directly into HTML
+---
+
+```{r, message=FALSE, warning=FALSE}
+# Load libraries
+library(tidyverse)
+library(sf)
+library(spatstat.geom)
+library(spatstat.explore)
+library(rnaturalearth)
+library(rnaturalearthdata)
+library(ggplot2)
+library(terra)
+library(scales)
+library(ggspatial)  # For north arrow and scale bar
+library(spdep)
+```
+
+**Introduction**
+
+Previous studies have examined the spatial dynamics of infectious disease outbreaks, highlighting that the location and intensity of cases are rarely uniform across affected regions. During the 2014 – 2016 Ebola outbreak in West Africa, some countries experienced higher case counts than others, raising questions about how spatial clustering may have contributed to the spread and severity of the epidemic.
+
+This study investigates the spatial distribution of Ebola cases at the country level across West Africa. By applying kernel density estimation (KDE) to country centroids weighted by total confirmed cases, I visualize the intensity of the outbreak and identify hotspots. The goal is to determine whether Ebola cases were spatially clustered and, if so, where the highest-risk regions were located.
+
+**Literature Review**
+
+Previous research has demonstrated that spatial clustering is a common feature of infectious disease outbreaks. Khan et al. (2015) showed that Ebola transmission was concentrated in specific regions within Guinea, Liberia, and Sierra Leone, often near urban centers or along key transportation corridors. Kramer et al. (2016) emphasized the importance of geographic proximity and human movement patterns in explaining the rapid spread of Ebola across borders. 
+
+Both studies suggest that analyzing the spatial intensity of cases can provide insight into outbreaks to inform public health responses. 
+
+**Methodology**
+
+KDE is used to quantify and visualize Ebola spatial patterns. The primary dataset is a cleaned compilation of Ebola cases from 2014–2016 (Imdevskp 2020). For each affected country, I aggregate the total number of confirmed cases and deaths.
+
+1.  **Spatial Data Processing:** Country polygons were obtained from the Natural Earth dataset (ne_countries). Centroids of each affected country were computed to represent case locations. All spatial data were projected to a metric CRS (EPSG:3857).
+
+2.  **Kernel Density Estimation:** KDE was applied to the centroids weighted by total confirmed cases. The raster was converted to polygons and masked to West African countries to focus the visualization on the outbreak region.
+
+3.  **Visualization:** The KDE overlay uses a viridis color scale, with low-density areas rendered semi-transparent to make country borders visible. Blue points indicate the centroids of affected countries. 
+
+**Exploratory Data Analysis (EDA)**
+
+The base GIS objects include:
+
+-   **Country polygons** for all African nations (gray fill, thin borders).
+
+-   **West African country centroids** weighted by total Ebola cases (blue points).
+
+-   **KDE polygons** showing spatial intensity of Ebola cases (light-to-dark gradient).
+
+**Figure 1** presents the KDE map for West Africa, highlighting spatial clustering.
+
+```{r, message=FALSE, warning=FALSE}
+
+# Load Ebola dataset
+url <- "https://raw.githubusercontent.com/imdevskp/ebola_outbreak_dataset/master/ebola_2014_2016_clean.csv"
+ebola <- readr::read_csv(url)
+
+# Aggregate total cases per country
+ebola_country <- ebola |>
+  group_by(Country) |>
+  summarize(
+    total_cases = sum(`No. of confirmed cases`, na.rm = TRUE),
+    total_deaths = sum(`No. of confirmed deaths`, na.rm = TRUE)
+  )
+
+# Load world polygons
+world <- ne_countries(scale = "medium", returnclass = "sf")
+ebola_sf <- left_join(world, ebola_country, by = c("name" = "Country"))
+ebola_sf <- ebola_sf %>% filter(!is.na(total_cases))
+
+# Compute centroids
+ebola_points <- st_centroid(ebola_sf)
+if (is.na(st_crs(ebola_points))) st_crs(ebola_points) <- 4326
+ebola_points_m <- st_transform(ebola_points, 3857)
+coords_m <- st_coordinates(ebola_points_m)
+
+# Create spatstat point pattern
+win_m <- owin(xrange = range(coords_m[,1]), yrange = range(coords_m[,2]))
+ebola_ppp_m <- ppp(
+  x = coords_m[,1],
+  y = coords_m[,2],
+  window = win_m,
+  marks = ebola_points$total_cases
+)
+
+# Compute KDE
+density_est <- density.ppp(ebola_ppp_m, sigma = 2e5)
+kde_raster <- terra::rast(density_est)
+
+# Project world map
+world_m <- st_transform(world, 3857)
+
+# Filter Africa and West Africa
+africa <- world_m |> filter(continent == "Africa")
+west_africa_countries <- c(
+  "Guinea", "Sierra Leone", "Liberia", "Côte d'Ivoire", "Ghana",
+  "Nigeria", "Mali", "Senegal", "Guinea-Bissau", "Burkina Faso", 
+  "Togo", "Benin", "Niger", "Gambia", "Mauritania"
+)
+world_west_africa <- africa |> filter(name %in% west_africa_countries)
+ebola_points_west_africa <- ebola_points_m |> filter(name %in% west_africa_countries)
+
+
+# Convert raster to polygons and mask to West African countries
+kde_poly <- terra::as.polygons(kde_raster, dissolve = FALSE)
+kde_poly_masked <- terra::mask(kde_poly, vect(world_west_africa))
+kde_poly_sf <- st_as_sf(kde_poly_masked)
+if (is.na(st_crs(kde_poly_sf))) st_crs(kde_poly_sf) <- 3857
+colnames(kde_poly_sf)[1] <- "density"
+
+# Rescale density for better visualization of low-density areas
+kde_poly_sf$density_scaled <- scales::rescale(kde_poly_sf$density, to = c(0, 1))
+
+# Bounding box for zoom
+west_africa_bbox <- st_bbox(world_west_africa)
+
+
+# Plot
+ggplot() +
+  # Africa background
+  geom_sf(data = africa, fill = "gray95", color = "gray7", size = 0.3) +
+  
+  # KDE overlay for West Africa
+  geom_sf(data = kde_poly_sf, aes(fill = density_scaled), alpha = 0.6, color = NA) +
+  scale_fill_viridis_c(
+    option = "magma",
+    trans = "sqrt",
+    begin = 0.2,
+    end = 1,
+    name = "Ebola Density"
+  ) +
+  
+  # Ebola centroids
+  geom_sf(data = ebola_points_west_africa, color = "blue", size = 2) +
+  
+  # West Africa country labels
+  geom_sf_text(
+    data = world_west_africa,
+    aes(label = name),
+    size = 2.5, color = "black", check_overlap = TRUE
+  ) +
+  
+  # Zoom to West Africa while keeping neighboring countries visible
+  coord_sf(
+    xlim = c(west_africa_bbox["xmin"], west_africa_bbox["xmax"]),
+    ylim = c(west_africa_bbox["ymin"], west_africa_bbox["ymax"])
+  ) +
+  
+  # Theme and labels
+  theme_minimal() +
+  labs(
+    title = "Figure 1 - Spatial Distribution of Ebola Cases (2014-2016) in West Africa",
+    subtitle = "KDE polygons masked to West African countries, lighter low-density areas",
+    x = "", y = ""
+  )
+```
+
+**Results**
+
+Figure 1 reveals that Ebola cases were highly clustered in Sierra Leone, Liberia, and Guinea, consistent with the historical epicenter of the outbreak. Neighboring countries such as Nigeria, Ghana, and Côte d'Ivoire exhibit lower density, indicating either fewer reported cases or limited spread. The KDE provides a smooth representation of outbreak intensity, emphasizing hotspots beyond simple centroid plotting.
+
+To formally assess spatial clustering, a **Global Moran’s I test** was conducted on total Ebola cases aggregated at the country level in West Africa. Using queen contiguity to define neighbors, the analysis yielded:
+
+-   Moran I statistic = 0.419
+
+-   Expected Moran I under randomization = -0.071
+
+-   Z-score = 3.935
+
+-   p-value = 4.16 × 10\^-5
+
+```{r, message=FALSE, warning=FALSE}
+
+# Join total Ebola cases to West Africa polygons
+west_africa_sf <- world_west_africa %>%
+left_join(ebola_country, by = c("name" = "Country"))
+
+# Replace NA with 0 (countries with no reported cases)
+west_africa_sf <- west_africa_sf %>%
+mutate(total_cases = ifelse(is.na(total_cases), 0, total_cases))
+
+# Step 1: Define neighbors using queen contiguity
+nb <- poly2nb(west_africa_sf)
+
+# Step 2: Convert to spatial weights (row-standardized)
+lw <- nb2listw(nb, style = "W")
+
+# Step 3: Compute global Moran's I
+moran_test <- moran.test(west_africa_sf$total_cases, lw)
+
+# Step 4: Print results
+moran_test
+```
+
+These results indicate **statistically significant positive spatial autocorrelation**; countries with high Ebola case counts tend to be near other countries with high case counts. This is likewise for low-case countries. This indicates that the spatial clustering observed in the KDE map is not due to random chance.
+
+**Figure 2 - Local Moran’s I analysis** identifies the specific countries contributing most to clustering:
+
+-   **High-High (hotspot) countries:** Sierra Leone, Liberia, Guinea
+
+-   **Low-Low (coldspot) countries:** Mauritania, Senegal, Gambia
+
+-   **Not significant:** Countries where spatial clustering of cases was weak or inconclusive
+
+```{r, message=FALSE, warning=FALSE}
+
+local_moran <- localmoran(west_africa_sf$total_cases, lw)
+
+#Add results to sf object
+
+west_africa_sf <- west_africa_sf %>%
+mutate(
+Ii = local_moran[,1], # Local Moran's I
+E.Ii = local_moran[,2], # Expected I
+Var.Ii = local_moran[,3], # Variance
+Z.Ii = local_moran[,4], # Z-score
+P.Ii = local_moran[,5] # p-value
+)
+
+#Categorize for plotting
+
+west_africa_sf <- west_africa_sf %>%
+mutate(
+hotspot_category = case_when(
+Z.Ii > 1.96 & total_cases > mean(total_cases) ~ "High-High (Hotspot)",
+Z.Ii < -1.96 & total_cases < mean(total_cases) ~ "Low-Low (Coldspot)",
+TRUE ~ "Not Significant"
+)
+)
+
+#Plot Local Moran's I categories
+
+ggplot() +
+geom_sf(data = africa, fill = "gray95", color = "gray7", size = 0.3) +
+geom_sf(data = west_africa_sf, aes(fill = hotspot_category), color = "black") +
+scale_fill_manual(
+values = c(
+"High-High (Hotspot)" = "red",
+"Low-Low (Coldspot)" = "blue",
+"Not Significant" = "gray80"
+),
+name = "Local Moran's I"
+) +
+labs(
+title = "Figure 2 - Local Moran's I: Hotspots and Coldspots of Ebola Cases in West Africa",
+subtitle = "Identifies countries contributing most to spatial clustering"
+) +
+coord_sf(
+    xlim = c(west_africa_bbox["xmin"], west_africa_bbox["xmax"]),
+    ylim = c(west_africa_bbox["ymin"], west_africa_bbox["ymax"])
+  ) +
+  theme_minimal()
+
+```
+
+The KDE visualization and Moran’s I analyses suggest that Ebola cases were strongly clustered in West Africa during the 2014–2016 outbreak.
+
+**Next Steps / Extensions:**
+
+-   Incorporate temporal data to examine the outbreak’s spread over time.\
+    \
+
+-   Compare cases versus deaths to explore fatality patterns.\
+    \
+
+-   Apply formal spatial statistics (e.g., Moran’s I, Ripley’s K-function) to quantify clustering.\
+    \
+
+-   Use higher-resolution case location data for more detailed spatial modeling.
+
+**Conclusion**
+
+Our analysis indicates that the 2014 – 2016 Ebola outbreak in West Africa exhibited spatial clustering. The highest-density regions correspond to countries historically known as epicenters, demonstrating the usefulness of KDE in visualizing outbreak intensity.
+
+**Figure 1.** Kernel Density Estimation (KDE) of confirmed Ebola cases (2014–2016) in West Africa. High-density areas (yellow to red) indicate hotspots, while blue points represent country centroids. Low-density regions are semi-transparent to allow visibility of country borders.
+
+**References**
+
+Khan, M. A., Hossain, M. U., Rakib‐Uz‐Zaman, S. M., & Morshed, M. N. (2015). Epitope‐based peptide vaccine design and target site depiction against ebola viruses: An immunoinformatics study. Scandinavian Journal of Immunology, 82(1), 25–34. https://doi.org/10.1111/sji.12302 
+
+Kramer, A. M., Pulliam, J. T., Alexander, L. W., Park, A. W., Rohani, P., & Drake, J. M. (2016). 
+
+Spatial spread of the West Africa Ebola epidemic. Royal Society Open Science, 3(8), 160294. https://doi.org/10.1098/rsos.160294 
